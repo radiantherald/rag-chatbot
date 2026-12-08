@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import {
   BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   FileUp,
   FolderOpen,
   Landmark,
@@ -17,7 +22,7 @@ import {
   Menu,
   MessageSquare,
   Plus,
-  RefreshCw,
+  Search,
   Send,
   Sparkles,
   Trash2,
@@ -257,6 +262,359 @@ function AuthScreen({ onAuthenticated }) {
   );
 }
 
+function DocumentsExplorerView({ username, initialKb, onLogout }) {
+  const [libraries, setLibraries] = useState([]);
+  const [kbName, setKbName] = useState(initialKb || 'vision_kb');
+  const [sources, setSources] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('All');
+  const [expandedDoc, setExpandedDoc] = useState(null);
+  const [docPages, setDocPages] = useState({});
+  const [loadingPages, setLoadingPages] = useState('');
+
+  useEffect(() => {
+    api
+      .listLibraries()
+      .then((res) => {
+        const libs = res.libraries || [];
+        setLibraries(libs);
+        if (libs.length > 0 && !libs.includes(kbName)) {
+          setKbName(libs[0]);
+        }
+      })
+      .catch(() => setLibraries([]));
+  }, []);
+
+  useEffect(() => {
+    if (!kbName) return;
+    setLoading(true);
+    setExpandedDoc(null);
+    const url = new URL(window.location.href);
+    url.searchParams.set('kb', kbName);
+    window.history.replaceState({}, '', url.toString());
+    api
+      .getLibrary(kbName)
+      .then((res) => setSources(res.sources || []))
+      .catch(() => setSources([]))
+      .finally(() => setLoading(false));
+  }, [kbName]);
+
+  const stats = useMemo(() => {
+    let totalPages = 0;
+    let totalChars = 0;
+    let activeCount = 0;
+    let supersededCount = 0;
+    for (const s of sources) {
+      totalPages += Number(s.total_pages || 0);
+      totalChars += Number(s.total_chars || 0);
+      if ((s.status || 'Active').toLowerCase().includes('supersed')) {
+        supersededCount += 1;
+      } else {
+        activeCount += 1;
+      }
+    }
+    return {
+      totalDocs: sources.length,
+      totalPages,
+      totalChars,
+      estTokens: Math.round(totalChars / 4),
+      activeCount,
+      supersededCount,
+    };
+  }, [sources]);
+
+  const filteredSources = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return sources.filter((s) => {
+      const st = (s.status || 'Active').toLowerCase();
+      if (statusFilter === 'Active' && st !== 'active') return false;
+      if (statusFilter === 'Superseded' && !st.includes('supersed')) return false;
+      if (statusFilter === 'Amended' && !st.includes('amend')) return false;
+      if (!q) return true;
+      const hay = [
+        s.source,
+        s.circular_ref,
+        s.circular_date,
+        s.subject,
+        s.addressed_to,
+        s.superseded_by,
+        ...(s.applicable_entities || []),
+        ...(s.applicable_internal_teams || []),
+        ...(s.headings_preview || []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [sources, query, statusFilter]);
+
+  const togglePagesPreview = async (srcName) => {
+    if (expandedDoc === srcName) {
+      setExpandedDoc(null);
+      return;
+    }
+    setExpandedDoc(srcName);
+    if (docPages[srcName]) return;
+    setLoadingPages(srcName);
+    try {
+      const res = await api.getDocumentDetail(kbName, srcName);
+      setDocPages((prev) => ({ ...prev, [srcName]: res.pages || [] }));
+    } catch {
+      setDocPages((prev) => ({ ...prev, [srcName]: [] }));
+    } finally {
+      setLoadingPages('');
+    }
+  };
+
+  return (
+    <div className="explorer-page">
+      <div className="explorer-container">
+        <div className="explorer-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.8rem' }}>
+            <Landmark size={24} color="#60a5fa" />
+            <div>
+              <h1 style={{ margin: 0, fontSize: '1.35rem', fontWeight: 600 }}>
+                Stored Circulars Explorer
+              </h1>
+              <div style={{ fontSize: '0.82rem', color: '#9ca3af', marginTop: '2px' }}>
+                Library: <strong style={{ color: '#e5e7eb' }}>{kbName}</strong> · Signed in as{' '}
+                <strong style={{ color: '#e5e7eb' }}>{username}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+            {libraries.length > 1 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>Switch Library:</span>
+                {libraries.map((lib) => (
+                  <button
+                    key={lib}
+                    type="button"
+                    className={`docs-pill-btn${lib === kbName ? ' open' : ''}`}
+                    onClick={() => setKbName(lib)}
+                  >
+                    {lib}
+                  </button>
+                ))}
+              </div>
+            )}
+            <a href="/" className="docs-pill-btn" style={{ textDecoration: 'none' }}>
+              ← Open Chat
+            </a>
+            <button type="button" className="docs-pill-btn" onClick={onLogout}>
+              <LogOut size={13} /> Logout
+            </button>
+          </div>
+        </div>
+
+        <div className="explorer-stats-grid">
+          <div className="explorer-stat-card">
+            <div className="explorer-stat-label">Total Circulars</div>
+            <div className="explorer-stat-value">{stats.totalDocs}</div>
+          </div>
+          <div className="explorer-stat-card">
+            <div className="explorer-stat-label">Active / Superseded</div>
+            <div className="explorer-stat-value">
+              <span style={{ color: '#6ee7b7' }}>{stats.activeCount}</span>
+              <span style={{ color: '#64748b', fontSize: '1rem' }}> / </span>
+              <span style={{ color: '#fca5a5' }}>{stats.supersededCount}</span>
+            </div>
+          </div>
+          <div className="explorer-stat-card">
+            <div className="explorer-stat-label">Total Pages</div>
+            <div className="explorer-stat-value">{stats.totalPages.toLocaleString()}</div>
+          </div>
+          <div className="explorer-stat-card">
+            <div className="explorer-stat-label">Library Context Size</div>
+            <div className="explorer-stat-value">
+              {(stats.totalChars / 1000).toFixed(1)}k chars{' '}
+              <span style={{ fontSize: '0.82rem', color: '#9ca3af', fontWeight: 400 }}>
+                (~{stats.estTokens.toLocaleString()} tok)
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="explorer-toolbar">
+          <div style={{ position: 'relative', flex: '1 1 320px', maxWidth: '480px' }}>
+            <Search
+              size={15}
+              color="#9ca3af"
+              style={{ position: 'absolute', left: '0.8rem', top: '50%', transform: 'translateY(-50%)' }}
+            />
+            <input
+              className="input"
+              style={{ paddingLeft: '2.25rem' }}
+              placeholder="Search filename, circular ref, subject, addressee, or team..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+            {['All', 'Active', 'Superseded', 'Amended'].map((st) => (
+              <button
+                key={st}
+                type="button"
+                className={`docs-pill-btn${statusFilter === st ? ' open' : ''}`}
+                onClick={() => setStatusFilter(st)}
+              >
+                {st}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {loading ? (
+          <div className="glass-card" style={{ color: '#9ca3af', textAlign: 'center', padding: '2.5rem' }}>
+            Loading stored circulars...
+          </div>
+        ) : filteredSources.length === 0 ? (
+          <div className="glass-card" style={{ color: '#9ca3af', textAlign: 'center', padding: '2.5rem' }}>
+            No circulars match the current filter.
+          </div>
+        ) : (
+          <div className="explorer-doc-grid">
+            {filteredSources.map((s) => {
+              const isOpen = expandedDoc === s.source;
+              const pages = docPages[s.source] || [];
+              return (
+                <div key={s.source} className="explorer-doc-card">
+                  <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+                    <div style={{ flex: 1, minWidth: '240px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                        <FileText size={17} color="#60a5fa" />
+                        <strong style={{ fontSize: '0.98rem', color: '#f8fafc', wordBreak: 'break-word' }}>
+                          {s.source}
+                        </strong>
+                        <StatusBadge status={s.status} />
+                      </div>
+                      <div style={{ fontSize: '0.8rem', color: '#94a3b8', marginTop: '0.3rem', display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>
+                        {s.circular_ref && <span>Ref: <strong style={{ color: '#cbd5e1' }}>{s.circular_ref}</strong></span>}
+                        {s.circular_date && <span>Date: <strong style={{ color: '#cbd5e1' }}>{s.circular_date}</strong></span>}
+                        {s.effective_date && <span>Effective: <strong style={{ color: '#cbd5e1' }}>{s.effective_date}</strong></span>}
+                        <span>Pages: <strong style={{ color: '#cbd5e1' }}>{s.total_pages}</strong></span>
+                        <span>Size: <strong style={{ color: '#cbd5e1' }}>{(s.total_chars || 0).toLocaleString()} chars</strong></span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      className={`docs-pill-btn${isOpen ? ' open' : ''}`}
+                      onClick={() => togglePagesPreview(s.source)}
+                    >
+                      <BookOpen size={13} color="#60a5fa" />
+                      <span>{isOpen ? 'Hide Extracted Pages' : 'View Extracted Pages'}</span>
+                    </button>
+                  </div>
+
+                  {(s.subject || s.addressed_to) && (
+                    <div style={{ marginTop: '0.7rem', fontSize: '0.84rem', lineHeight: 1.5, color: '#d1d5db' }}>
+                      {s.subject && (
+                        <div>
+                          <span style={{ color: '#94a3b8' }}>Subject: </span>
+                          {s.subject}
+                        </div>
+                      )}
+                      {s.addressed_to && (
+                        <div style={{ marginTop: '2px' }}>
+                          <span style={{ color: '#94a3b8' }}>Addressed To: </span>
+                          {s.addressed_to}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(s.superseded_by || s.supersedes_sources?.length > 0 || s.referenced_circulars?.length > 0) && (
+                    <div style={{ marginTop: '0.55rem', fontSize: '0.78rem', color: '#fbbf24', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                      {s.superseded_by && <div>⚠️ Superseded by: <strong>{s.superseded_by}</strong></div>}
+                      {s.supersedes_sources?.length > 0 && (
+                        <div style={{ color: '#93c5fd' }}>Supersedes: {s.supersedes_sources.join(', ')}</div>
+                      )}
+                      {s.referenced_circulars?.length > 0 && (
+                        <div style={{ color: '#94a3b8' }}>
+                          Referenced Circulars: {s.referenced_circulars.slice(0, 6).join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(s.applicable_entities?.length > 0 || s.applicable_internal_teams?.length > 0) && (
+                    <div style={{ marginTop: '0.65rem', display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                      {(s.applicable_entities || []).map((ent) => (
+                        <span key={`ent-${ent}`} className="explorer-tag">
+                          {ent}
+                        </span>
+                      ))}
+                      {(s.applicable_internal_teams || []).map((tm) => (
+                        <span
+                          key={`tm-${tm}`}
+                          className="explorer-tag"
+                          style={{ background: 'rgba(148, 163, 184, 0.12)', borderColor: 'rgba(148, 163, 184, 0.25)', color: '#cbd5e1' }}
+                        >
+                          {tm}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {!isOpen && s.headings_preview?.length > 0 && (
+                    <div style={{ marginTop: '0.55rem', fontSize: '0.76rem', color: '#94a3b8' }}>
+                      Sections: {s.headings_preview.join(' · ')}
+                    </div>
+                  )}
+
+                  {isOpen && (
+                    <div className="explorer-pages-box">
+                      {loadingPages === s.source ? (
+                        <div style={{ color: '#93c5fd', fontSize: '0.84rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                          <Loader2 size={14} className="spin" /> Loading extracted pages...
+                        </div>
+                      ) : pages.length === 0 ? (
+                        <div style={{ color: '#9ca3af', fontSize: '0.82rem' }}>No page text found.</div>
+                      ) : (
+                        pages.map((pg) => (
+                          <div
+                            key={pg.label}
+                            style={{
+                              paddingBottom: '0.75rem',
+                              marginBottom: '0.75rem',
+                              borderBottom: '1px solid rgba(255,255,255,0.06)',
+                            }}
+                          >
+                            <div style={{ fontSize: '0.78rem', fontWeight: 600, color: '#93c5fd', marginBottom: '0.3rem' }}>
+                              {pg.label} ({(pg.char_count || 0).toLocaleString()} chars)
+                            </div>
+                            <pre
+                              style={{
+                                margin: 0,
+                                whiteSpace: 'pre-wrap',
+                                wordBreak: 'break-word',
+                                fontFamily: 'inherit',
+                                fontSize: '0.81rem',
+                                lineHeight: 1.55,
+                                color: '#d1d5db',
+                              }}
+                            >
+                              {pg.content}
+                            </pre>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [username, setUsername] = useState(() => getStoredSession().username || '');
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -277,7 +635,10 @@ export default function App() {
 
   const [messages, setMessages] = useState([]);
   const [recentChats, setRecentChats] = useState([]);
+  const [chatSearch, setChatSearch] = useState('');
   const [activeChatId, setActiveChatId] = useState(null);
+  const [docsOpen, setDocsOpen] = useState(false);
+  const [docsFilter, setDocsFilter] = useState('');
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
   const [statusLine, setStatusLine] = useState('');
@@ -287,11 +648,15 @@ export default function App() {
   const chatEndRef = useRef(null);
   const fileInputRef = useRef(null);
   const libMenuRef = useRef(null);
+  const docsMenuRef = useRef(null);
 
   useEffect(() => {
     const handleOutside = (e) => {
       if (libMenuRef.current && !libMenuRef.current.contains(e.target)) {
         setLibMenuOpen(false);
+      }
+      if (docsMenuRef.current && !docsMenuRef.current.contains(e.target)) {
+        setDocsOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -351,13 +716,13 @@ export default function App() {
     }
   }, [username]);
 
-  const refreshChats = async (kbName) => {
+  const refreshChats = async (kbName, q = chatSearch) => {
     if (!username || !kbName || creatingNewLib) {
       setRecentChats([]);
       return;
     }
     try {
-      const res = await api.listChats(kbName);
+      const res = await api.listChats(kbName, q);
       setRecentChats(res.chats || []);
     } catch {
       setRecentChats([]);
@@ -375,6 +740,7 @@ export default function App() {
     }
     setMessages([]);
     setActiveChatId(null);
+    setChatSearch('');
     setChatError('');
     setLoadingLib(true);
     api
@@ -384,8 +750,16 @@ export default function App() {
       })
       .catch(() => setSources([]))
       .finally(() => setLoadingLib(false));
-    refreshChats(selectedLib);
+    refreshChats(selectedLib, '');
   }, [username, selectedLib, creatingNewLib]);
+
+  useEffect(() => {
+    if (!username || creatingNewLib || !selectedLib) return;
+    const t = setTimeout(() => {
+      refreshChats(selectedLib, chatSearch);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [chatSearch]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -503,11 +877,9 @@ export default function App() {
             citations: res.citations,
             referenced_images: res.referenced_images,
             execution_time_seconds: res.execution_time_seconds,
-            cached: res.cached,
-            cache_key: res.cache_key,
           },
         ]);
-        refreshChats(activeKbName);
+        refreshChats(activeKbName, chatSearch);
       }
     } catch (err) {
       setMessages([
@@ -550,17 +922,6 @@ export default function App() {
     }
   };
 
-  const handleClearCache = async (msgIndex, cacheKey) => {
-    try {
-      await api.clearCacheEntry(activeKbName, cacheKey);
-      setMessages((prev) =>
-        prev.map((m, idx) => (idx === msgIndex ? { ...m, cache_key: null } : m)),
-      );
-    } catch {
-      /* ignore */
-    }
-  };
-
   if (checkingAuth) {
     return (
       <div className="auth-page">
@@ -573,10 +934,31 @@ export default function App() {
     return <AuthScreen onAuthenticated={(u) => setUsername(u)} />;
   }
 
+  const urlParams = new URLSearchParams(window.location.search);
+  if (urlParams.get('view') === 'documents') {
+    return (
+      <DocumentsExplorerView
+        username={username}
+        initialKb={urlParams.get('kb') || selectedLib}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  const popoverFilteredSources = docsFilter.trim()
+    ? sources.filter(
+        (s) =>
+          s.source.toLowerCase().includes(docsFilter.trim().toLowerCase()) ||
+          (s.circular_ref || '').toLowerCase().includes(docsFilter.trim().toLowerCase()) ||
+          (s.subject || '').toLowerCase().includes(docsFilter.trim().toLowerCase()),
+      )
+    : sources;
+
   return (
     <div className="app-shell">
       {/* Sidebar */}
       <aside className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`}>
+        <div className="sidebar-inner">
         <div className="sidebar-brand">
           <h2>
             <Landmark size={19} color="#60a5fa" /> BBPS Compliance
@@ -597,8 +979,22 @@ export default function App() {
 
         <div className="divider" />
 
-        <div className="section-title">
-          <FolderOpen size={16} color="#93c5fd" /> Circular Library
+        <div className="section-title" style={{ justifyContent: 'space-between' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem' }}>
+            <FolderOpen size={16} color="#93c5fd" /> Circular Library
+          </span>
+          {libraries.includes(activeKbName) && (
+            <button
+              type="button"
+              className="recent-chat-del"
+              style={{ opacity: 0.75 }}
+              onClick={handleDeleteLibrary}
+              title={`Delete library "${activeKbName}"`}
+              aria-label={`Delete library ${activeKbName}`}
+            >
+              <Trash2 size={14} />
+            </button>
+          )}
         </div>
 
         {libraries.length > 0 ? (
@@ -690,33 +1086,6 @@ export default function App() {
           </div>
         )}
 
-        {sources.length > 0 && (
-          <Expander title={`🗃️ Stored Circulars (${sources.length})`}>
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '0.55rem',
-                maxHeight: '220px',
-                overflowY: 'auto',
-                paddingRight: '4px',
-              }}
-            >
-              {sources.map((s) => (
-                <div key={s.source} style={{ fontSize: '0.8rem', lineHeight: 1.35 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.35rem' }}>
-                    <strong style={{ wordBreak: 'break-word' }}>{s.source}</strong>
-                    <StatusBadge status={s.status} />
-                  </div>
-                  <div style={{ color: '#9ca3af', fontSize: '0.74rem', marginTop: '2px' }}>
-                    {[s.circular_ref, s.circular_date, `${s.total_pages}p`].filter(Boolean).join(' | ')}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </Expander>
-        )}
-
         <div style={{ marginTop: '0.35rem', marginBottom: '0.65rem' }}>
           <label className="field-label">Upload BBPS Circulars &amp; Documents</label>
           <input
@@ -785,57 +1154,70 @@ export default function App() {
 
         {uploadNotice && <div className="alert alert-success" style={{ fontSize: '0.78rem' }}>{uploadNotice}</div>}
 
-        {libraries.includes(activeKbName) && (
-          <button type="button" className="btn btn-danger" onClick={handleDeleteLibrary}>
-            <Trash2 size={15} /> Delete Library
-          </button>
-        )}
-
-        {recentChats.length > 0 && (
+        {(recentChats.length > 0 || chatSearch.trim().length > 0) && (
           <>
             <div className="divider" />
             <div className="section-title" style={{ marginBottom: '0.45rem' }}>
               <MessageSquare size={15} color="#93c5fd" /> Recent Chats ({recentChats.length})
             </div>
-            <div className="recent-chats-list">
-              {recentChats.map((c) => {
-                const isActive = c.id === activeChatId;
-                return (
-                  <div
-                    key={c.id}
-                    role="button"
-                    tabIndex={0}
-                    className={`recent-chat-item${isActive ? ' active' : ''}`}
-                    onClick={() => handleSelectChat(c.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') handleSelectChat(c.id);
-                    }}
-                    title={c.title}
-                  >
-                    <span className="recent-chat-title">{c.title}</span>
-                    <button
-                      type="button"
-                      className="recent-chat-del"
-                      onClick={(e) => handleDeleteChat(e, c.id)}
-                      aria-label="Delete chat"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                );
-              })}
+            <div style={{ position: 'relative', marginBottom: '0.45rem' }}>
+              <Search
+                size={13}
+                color="#9ca3af"
+                style={{ position: 'absolute', left: '0.62rem', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}
+              />
+              <input
+                className="input"
+                style={{ padding: '0.38rem 0.65rem 0.38rem 1.85rem', fontSize: '0.78rem', borderRadius: '10px' }}
+                placeholder="Search words in chats..."
+                value={chatSearch}
+                onChange={(e) => setChatSearch(e.target.value)}
+              />
             </div>
+            {recentChats.length === 0 ? (
+              <div style={{ fontSize: '0.76rem', color: '#9ca3af', padding: '0.25rem 0.2rem' }}>
+                No chats matching "{chatSearch.trim()}"
+              </div>
+            ) : (
+              <div className="recent-chats-list">
+                {recentChats.map((c) => {
+                  const isActive = c.id === activeChatId;
+                  return (
+                    <div
+                      key={c.id}
+                      role="button"
+                      tabIndex={0}
+                      className={`recent-chat-item${isActive ? ' active' : ''}`}
+                      onClick={() => handleSelectChat(c.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') handleSelectChat(c.id);
+                      }}
+                      title={c.match_snippet || c.title}
+                    >
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="recent-chat-title">{c.title}</div>
+                        {c.match_snippet && (
+                          <div style={{ fontSize: '0.7rem', color: '#93c5fd', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {c.match_snippet}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="recent-chat-del"
+                        onClick={(e) => handleDeleteChat(e, c.id)}
+                        aria-label="Delete chat"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </>
         )}
 
-        <div style={{ marginTop: 'auto', paddingTop: '1rem' }}>
-          <div className="divider" />
-          <div style={{ fontSize: '0.8rem', color: '#9ca3af', marginBottom: '0.55rem' }}>
-            Signed in as <strong style={{ color: '#e5e7eb' }}>{username}</strong>
-          </div>
-          <button type="button" className="btn" onClick={handleLogout}>
-            <LogOut size={15} /> Logout
-          </button>
         </div>
       </aside>
 
@@ -845,9 +1227,99 @@ export default function App() {
           <button type="button" className="icon-btn" onClick={() => setSidebarOpen(!sidebarOpen)}>
             <Menu size={16} /> {sidebarOpen ? 'Hide Sidebar' : 'Libraries'}
           </button>
-          <div style={{ fontSize: '0.8rem', color: '#9ca3af' }}>
-            Library: <strong style={{ color: '#e5e7eb' }}>{activeKbName}</strong>
-            {loadingLib ? ' (loading...)' : sources.length > 0 ? ` · ${sources.length} document(s)` : ''}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.9rem', fontSize: '0.8rem', color: '#9ca3af' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', position: 'relative' }} ref={docsMenuRef}>
+              <span>
+                Library: <strong style={{ color: '#e5e7eb' }}>{activeKbName}</strong>
+                {loadingLib ? ' (loading...)' : ''}
+              </span>
+              {!loadingLib && sources.length > 0 && (
+                <button
+                  type="button"
+                  className={`docs-pill-btn${docsOpen ? ' open' : ''}`}
+                  onClick={() => setDocsOpen((prev) => !prev)}
+                  aria-expanded={docsOpen}
+                >
+                  <BookOpen size={13} color="#60a5fa" />
+                  <span>{sources.length} document(s)</span>
+                  <ChevronDown
+                    size={13}
+                    style={{
+                      transform: docsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                      transition: 'transform 0.16s ease',
+                    }}
+                  />
+                </button>
+              )}
+              {docsOpen && sources.length > 0 && (
+                <div className="docs-popover">
+                  <div className="docs-popover-header">
+                    <span>Stored Circulars ({sources.length})</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                      <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 400 }}>
+                        Click @ to tag
+                      </span>
+                      <a
+                        href={`/?view=documents&kb=${encodeURIComponent(activeKbName)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="docs-tag-btn"
+                        style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '0.28rem' }}
+                        title="Open full document explorer in a new tab"
+                      >
+                        <span>Open in new tab</span>
+                        <ExternalLink size={11} />
+                      </a>
+                    </div>
+                  </div>
+                  {sources.length > 5 && (
+                    <input
+                      className="input"
+                      style={{ padding: '0.4rem 0.65rem', fontSize: '0.78rem', marginBottom: '0.5rem' }}
+                      placeholder="Filter circulars..."
+                      value={docsFilter}
+                      onChange={(e) => setDocsFilter(e.target.value)}
+                    />
+                  )}
+                  <div className="docs-popover-list">
+                    {popoverFilteredSources.map((s) => (
+                      <div key={s.source} className="docs-popover-item">
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                            <strong style={{ color: '#f1f5f9', fontSize: '0.82rem', wordBreak: 'break-word' }}>
+                              {s.source}
+                            </strong>
+                            <StatusBadge status={s.status} />
+                          </div>
+                          <div style={{ color: '#9ca3af', fontSize: '0.74rem', marginTop: '2px' }}>
+                            {[s.circular_ref, s.circular_date, `${s.total_pages}p`].filter(Boolean).join(' | ')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="docs-tag-btn"
+                          title={`Tag @${s.source} in chat`}
+                          onClick={() => {
+                            setInputText((prev) => `${prev ? prev.trimEnd() + ' ' : ''}@${s.source} `);
+                            setDocsOpen(false);
+                          }}
+                        >
+                          @
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            <span style={{ width: '1px', height: '16px', background: 'rgba(255,255,255,0.12)' }} />
+            <span>
+              Signed in as <strong style={{ color: '#e5e7eb' }}>{username}</strong>
+            </span>
+            <button type="button" className="docs-pill-btn" onClick={handleLogout} title="Logout">
+              <LogOut size={13} color="#9ca3af" />
+              <span>Logout</span>
+            </button>
           </div>
         </div>
 
@@ -889,14 +1361,15 @@ export default function App() {
               <div key={idx} className={`msg-card ${msg.role}`}>
                 <div className="msg-role">
                   {msg.role === 'user' ? 'You' : 'BBPS Assistant'}
-                  {msg.cached && <span style={{ color: '#60a5fa' }}>· ⚡ Cached</span>}
                   {msg.execution_time_seconds !== undefined && (
                     <span>· {msg.execution_time_seconds}s</span>
                   )}
                 </div>
 
                 <div className="markdown-body">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
+                    {msg.content}
+                  </ReactMarkdown>
                 </div>
 
                 {msg.role === 'assistant' && msg.citations?.length > 0 && (
@@ -941,15 +1414,6 @@ export default function App() {
                 {msg.role === 'assistant' && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.65rem' }}>
                     <CopyButton text={msg.content} />
-                    {msg.cache_key && (
-                      <button
-                        type="button"
-                        className="btn btn-pill"
-                        onClick={() => handleClearCache(idx, msg.cache_key)}
-                      >
-                        <RefreshCw size={12} /> Refresh
-                      </button>
-                    )}
                   </div>
                 )}
               </div>

@@ -53,6 +53,10 @@ export const api = {
   me: () => apiFetch('/api/auth/me'),
   listLibraries: () => apiFetch('/api/libraries'),
   getLibrary: (kbName) => apiFetch(`/api/libraries/${encodeURIComponent(kbName)}`),
+  getDocumentDetail: (kbName, sourceName) =>
+    apiFetch(
+      `/api/libraries/${encodeURIComponent(kbName)}/documents/${encodeURIComponent(sourceName)}`,
+    ),
   uploadToLibrary: (kbName, files) => {
     const form = new FormData();
     for (const f of files) {
@@ -65,16 +69,14 @@ export const api = {
   },
   deleteLibrary: (kbName) =>
     apiFetch(`/api/libraries/${encodeURIComponent(kbName)}`, { method: 'DELETE' }),
-  listChats: (kbName) =>
-    apiFetch(`/api/libraries/${encodeURIComponent(kbName)}/chats`),
+  listChats: (kbName, q = '') => {
+    const qs = q && q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+    return apiFetch(`/api/libraries/${encodeURIComponent(kbName)}/chats${qs}`);
+  },
   getChat: (kbName, chatId) =>
     apiFetch(`/api/libraries/${encodeURIComponent(kbName)}/chats/${encodeURIComponent(chatId)}`),
   deleteChat: (kbName, chatId) =>
     apiFetch(`/api/libraries/${encodeURIComponent(kbName)}/chats/${encodeURIComponent(chatId)}`, {
-      method: 'DELETE',
-    }),
-  clearCacheEntry: (kbName, cacheKey) =>
-    apiFetch(`/api/cache/${encodeURIComponent(kbName)}/${encodeURIComponent(cacheKey)}`, {
       method: 'DELETE',
     }),
   streamChat: async (payload, onStatus, onHeartbeat) => {
@@ -88,31 +90,49 @@ export const api = {
       body: JSON.stringify(payload),
     });
     if (!resp.ok) {
-      throw new Error(`Chat request failed (${resp.status})`);
+      let detail = `Chat request failed (${resp.status})`;
+      try {
+        const errBody = await resp.json();
+        if (errBody?.detail) detail = errBody.detail;
+      } catch {
+        /* ignore */
+      }
+      throw new Error(detail);
     }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     let finalResult = null;
+    const handleChunk = (chunk) => {
+      const line = chunk.trim();
+      if (!line.startsWith('data: ')) return;
+      const evt = JSON.parse(line.slice(6));
+      if (evt.type === 'status' && onStatus) {
+        onStatus(evt.message);
+      } else if (evt.type === 'heartbeat' && onHeartbeat) {
+        onHeartbeat(evt.elapsed);
+      } else if (evt.type === 'result') {
+        finalResult = evt.data;
+      } else if (evt.type === 'error') {
+        throw new Error(evt.detail || 'Error running pipeline');
+      }
+    };
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const chunk of buffer.split('\n\n')) {
+            if (chunk.trim()) handleChunk(chunk);
+          }
+        }
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       const parts = buffer.split('\n\n');
       buffer = parts.pop() || '';
       for (const chunk of parts) {
-        const line = chunk.trim();
-        if (!line.startsWith('data: ')) continue;
-        const evt = JSON.parse(line.slice(6));
-        if (evt.type === 'status' && onStatus) {
-          onStatus(evt.message);
-        } else if (evt.type === 'heartbeat' && onHeartbeat) {
-          onHeartbeat(evt.elapsed);
-        } else if (evt.type === 'result') {
-          finalResult = evt.data;
-        } else if (evt.type === 'error') {
-          throw new Error(evt.detail || 'Error running pipeline');
-        }
+        handleChunk(chunk);
       }
     }
     if (!finalResult) {

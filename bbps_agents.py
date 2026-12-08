@@ -387,9 +387,14 @@ def build_bbps_multi_agent_graph(
         m = re.search(r"\[.*?\]", text, re.DOTALL)
         if m:
             import json as _json
-            parsed = _json.loads(m.group(0))
-            if isinstance(parsed, list):
-                return [s for s in parsed if isinstance(s, str) and s in available]
+            try:
+                parsed = _json.loads(m.group(0))
+                if isinstance(parsed, list):
+                    matched_list = [s for s in parsed if isinstance(s, str) and s in available]
+                    if matched_list:
+                        return matched_list
+            except Exception:
+                pass
         return [s for s in available if s in text]
 
     def context_assembler_node(state: BBPSAgentState) -> Dict[str, Any]:
@@ -498,10 +503,10 @@ Your output MUST contain:
 1. **Circular Chronology & Supersession Status**: Identify which circular is older vs newer, whether one explicitly supersedes, amends, or references the other, and which circular currently prevails.
 2. **Cross-References & Links**: Any explicit circular numbers, guidelines, or clauses referenced between them.
 3. **Structured Changes & Differences Table**: A markdown table with columns:
-   | Clause / Topic | Older Circular (with [Ref / File, Page]) | Newer Circular (with [Ref / File, Page]) | Change Type (Added / Modified / Superseded / Unchanged) |
+   | Clause / Topic | Older Circular | Newer Circular | Change Type (Added / Modified / Superseded / Unchanged) |
 4. **Key Compliance Takeaways**: Concise summary of what actually changed vs remained unchanged.
 
-CRITICAL CITATION RULE: Every claim and every table cell MUST include an exact citation `[Ref or Filename | Page X]` from the evidence. Never invent circular numbers, dates, or page numbers."""),
+CRITICAL RULE: Never invent circular numbers, dates, or obligations not present in the evidence. Keep prose clean without repeating `[Ref | Page X]` tags after every sentence."""),
             ("human", "User Request: {query}\n\nEvidence:\n{evidence}"),
         ])
 
@@ -577,7 +582,7 @@ Provide a rigorous, evidence-backed assessment:
 3. **Action Items & Obligations for `{target_team}`**: Bullet list of concrete requirements, validations, timelines, or "None — no direct obligation on this team" if not applicable.
 4. **Supersession Caveat**: Note if the rule has been superseded or modified by a newer circular in the evidence.
 
-Every point MUST cite `[Ref or Filename | Page X]`. Do NOT assume applicability if the circular mandates action only on a different participant (e.g. COUs vs BOUs)."""),
+Do NOT assume applicability if the circular mandates action only on a different participant (e.g. COUs vs BOUs), and avoid repeating inline `[Ref | Page X]` brackets after every sentence."""),
             ("human", "Target Team / Entity: {target_team}\nUser Question: {query}\n\nCircular Registry Metadata:\n{registry_summary}\n\nRetrieved Evidence:\n{evidence}"),
         ])
 
@@ -715,6 +720,7 @@ STRICT VERIFICATION & ANTI-CONFUSION RULES:
 6. Do NOT append "Time taken" or a raw "Sources:" footer — the UI renders verified citation cards automatically.
 7. If recent conversation turns are present, use them to understand meta-follow-ups (e.g. "expand on point 2"), while still grounding every factual claim in the Circular Evidence below.
 8. Strictly follow the Formatting requirement below: keep factual answers direct and fluff-free unless an elaborate explanation is requested.
+9. At the very end of your response, on a new final line, output `USED_SOURCES: ["exact_filename.pdf"]` listing ONLY the exact `source` filename(s) from the evidence that you actually relied on to answer this question (or `USED_SOURCES: []` if none applied).
 
 {{manifest_section}}
 
@@ -737,6 +743,27 @@ Formatting requirement:
         thought_trace, clean_answer = strip_thinking_blocks(raw_final)
         if not clean_answer:
             clean_answer = raw_final.strip()
+
+        # Parse and strip optional USED_SOURCES trailer to keep the Sources list strictly relevant
+        used_match = re.search(r"(?:\n|^)\s*USED_SOURCES\s*:\s*(\[[^\n]*\])\s*$", clean_answer, flags=re.IGNORECASE)
+        if used_match:
+            raw_used = used_match.group(1)
+            clean_answer = clean_answer[: used_match.start()].rstrip()
+            try:
+                import json as _json
+                parsed_used = _json.loads(raw_used)
+                if isinstance(parsed_used, list):
+                    valid_used = {
+                        os.path.basename(str(item).strip())
+                        for item in parsed_used
+                        if item and os.path.basename(str(item).strip()) in retrieved_by_source
+                    }
+                    if valid_used:
+                        citations = [c for c in citations if c["source"] in valid_used]
+                    elif len(parsed_used) == 0 and "could not find" in clean_answer.lower():
+                        citations = []
+            except Exception:
+                pass
 
         # Prepend explicit Supersession Warning Banner if any superseded/amended circular was involved
         if supersession_alerts:

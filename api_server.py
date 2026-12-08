@@ -52,9 +52,6 @@ from ingestion_service import (
 AUTH_SECRET = (os.environ.get("BBPS_AUTH_SECRET") or "bbps-local-context-secret").encode("utf-8")
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
-# Per-user, per-KB exact answer cache: {(username, kb_name): {norm_q: {...}}}
-_ANSWER_CACHE: Dict[tuple, Dict[str, Dict[str, Any]]] = {}
-
 
 app = FastAPI(title="BBPS Circular Compliance API", version="2.0.0")
 
@@ -171,8 +168,6 @@ def _upsert_chat_turn(
         "content": assistant_payload.get("answer") or "",
         "citations": assistant_payload.get("citations") or [],
         "execution_time_seconds": assistant_payload.get("execution_time_seconds"),
-        "cached": bool(assistant_payload.get("cached")),
-        "cache_key": assistant_payload.get("cache_key"),
     }
     with _CHATS_LOCK:
         chats = _load_chats(chats_path)
@@ -251,13 +246,31 @@ def _format_sources_payload(doc_store: Dict[str, Any], registry: Dict[str, Any])
     for src in sorted(doc_store.keys()):
         entry = registry.get(src, {})
         info = doc_store.get(src, {})
+        headings_preview: List[str] = []
+        for pg in info.get("pages", []) or []:
+            for h in pg.get("headings") or []:
+                if h and h not in headings_preview:
+                    headings_preview.append(h)
+                if len(headings_preview) >= 6:
+                    break
+            if len(headings_preview) >= 6:
+                break
         items.append({
             "source": src,
             "circular_ref": entry.get("circular_ref") or "",
             "circular_date": entry.get("circular_date") or "",
+            "effective_date": entry.get("effective_date") or "",
             "status": entry.get("status") or "Active",
             "superseded_by": entry.get("superseded_by") or "",
+            "amended_by": entry.get("amended_by") or [],
+            "supersedes_sources": entry.get("supersedes_sources") or [],
+            "referenced_circulars": entry.get("referenced_circulars") or [],
             "subject": entry.get("subject") or "",
+            "addressed_to": entry.get("addressed_to") or "",
+            "applicable_entities": entry.get("primary_entities") or entry.get("applicable_entities") or [],
+            "applicable_internal_teams": entry.get("applicable_internal_teams") or [],
+            "applicable_biller_categories": entry.get("applicable_biller_categories") or [],
+            "headings_preview": headings_preview,
             "total_pages": info.get("total_pages", 1),
             "total_chars": info.get("total_chars", 0),
         })
@@ -338,6 +351,33 @@ def api_get_library(kb_name: str, username: str = Depends(get_current_user)):
     }
 
 
+@app.get("/api/libraries/{kb_name}/documents/{source_name}")
+def api_get_document_detail(kb_name: str, source_name: str, username: str = Depends(get_current_user)):
+    loaded = _load_or_migrate_library(username, kb_name)
+    safe_src = os.path.basename(source_name)
+    doc_info = loaded["doc_store"].get(safe_src)
+    if not doc_info:
+        raise HTTPException(status_code=404, detail="Document not found in library")
+    entry = loaded["registry"].get(safe_src, {})
+    return {
+        "kb_name": loaded["paths"]["kb_name"],
+        "source": safe_src,
+        "registry": entry,
+        "total_pages": doc_info.get("total_pages", 1),
+        "total_chars": doc_info.get("total_chars", 0),
+        "pages": [
+            {
+                "page_num": p.get("page_num", 1),
+                "label": p.get("label", ""),
+                "char_count": p.get("char_count", 0),
+                "headings": p.get("headings") or [],
+                "content": p.get("content", ""),
+            }
+            for p in (doc_info.get("pages") or [])
+        ],
+    }
+
+
 @app.post("/api/libraries/{kb_name}/upload")
 async def api_upload_to_library(
     kb_name: str,
@@ -387,8 +427,6 @@ async def api_upload_to_library(
     merged_tabular.update(loaded_tabular)
     save_tabular_data(merged_tabular, paths["tabular"])
 
-    _ANSWER_CACHE.pop((username, paths["kb_name"]), None)
-
     append_kb_log(
         paths["kb_log"],
         "ingestion",
@@ -421,25 +459,43 @@ def api_delete_library(kb_name: str, username: str = Depends(get_current_user)):
     for fpath in (paths["doc_store"], paths["registry"], paths["tabular"], paths["debug_images"], paths["kb_log"], paths["chats"]):
         if os.path.exists(fpath):
             os.remove(fpath)
-    _ANSWER_CACHE.pop((username, paths["kb_name"]), None)
     return {"deleted": paths["kb_name"]}
 
 
 @app.get("/api/libraries/{kb_name}/chats")
-def api_list_chats(kb_name: str, username: str = Depends(get_current_user)):
+def api_list_chats(kb_name: str, q: str = "", username: str = Depends(get_current_user)):
     paths = _user_paths(username, kb_name)
     with _CHATS_LOCK:
         chats = _load_chats(paths["chats"])
-    summaries = [
-        {
+    q_clean = (q or "").strip().lower()
+    summaries = []
+    for c in chats:
+        title = c.get("title") or "Untitled Chat"
+        msgs = c.get("messages") or []
+        match_snippet = ""
+        if q_clean:
+            title_hit = q_clean in title.lower()
+            matched_msg = next(
+                (m.get("content", "") for m in msgs if q_clean in (m.get("content") or "").lower()),
+                None,
+            )
+            if not title_hit and matched_msg is None:
+                continue
+            if matched_msg:
+                idx = matched_msg.lower().find(q_clean)
+                start = max(0, idx - 24)
+                end = min(len(matched_msg), idx + len(q_clean) + 46)
+                prefix = "..." if start > 0 else ""
+                suffix = "..." if end < len(matched_msg) else ""
+                match_snippet = prefix + re.sub(r"\s+", " ", matched_msg[start:end]).strip() + suffix
+        summaries.append({
             "id": c.get("id"),
-            "title": c.get("title") or "Untitled Chat",
+            "title": title,
             "created_at": c.get("created_at"),
             "updated_at": c.get("updated_at"),
-            "message_count": len(c.get("messages") or []),
-        }
-        for c in chats
-    ]
+            "message_count": len(msgs),
+            "match_snippet": match_snippet,
+        })
     return {"kb_name": paths["kb_name"], "chats": summaries}
 
 
@@ -464,14 +520,6 @@ def api_delete_chat(kb_name: str, chat_id: str, username: str = Depends(get_curr
             raise HTTPException(status_code=404, detail="Chat not found")
         _save_chats(paths["chats"], filtered)
     return {"deleted": chat_id}
-
-
-@app.delete("/api/cache/{kb_name}/{cache_key}")
-def api_clear_cache_entry(kb_name: str, cache_key: str, username: str = Depends(get_current_user)):
-    kb = _sanitize_kb_name(kb_name)
-    kb_cache = _ANSWER_CACHE.get((username, kb), {})
-    removed = kb_cache.pop(cache_key, None) is not None
-    return {"cleared": removed}
 
 
 # --- Chat Execution ---
@@ -516,7 +564,7 @@ def _parse_at_mentions(
 
 def _to_lc_history(items: List[ChatMessageItem]) -> List[Any]:
     out = []
-    for item in items or []:
+    for item in (items or [])[-10:]:
         if item.role == "user":
             out.append(HumanMessage(content=item.content))
         else:
@@ -524,7 +572,18 @@ def _to_lc_history(items: List[ChatMessageItem]) -> List[Any]:
     return clean_history(out)
 
 
+def _is_meta_followup(text: str) -> bool:
+    nq = (text or "").lower()
+    meta_cues = [
+        "point ", "bullet ", "above", "previous answer", "your last", "you just",
+        "expand on", "elaborate on that", "summarize that", "first one", "second one",
+    ]
+    return any(c in nq for c in meta_cues)
+
+
 def _run_chat_pipeline(username: str, req: ChatRequest, progress_cb=None) -> Dict[str, Any]:
+    if not (req.message or "").strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
     result = _run_chat_pipeline_core(username, req, progress_cb=progress_cb)
     paths = _user_paths(username, req.kb_name)
     saved_id, saved_title = _upsert_chat_turn(
@@ -557,21 +616,7 @@ def _run_chat_pipeline_core(username: str, req: ChatRequest, progress_cb=None) -
         or (req.target_team and req.target_team != "Auto-detect")
         or (not req.include_superseded)
     )
-
-    kb_cache = _ANSWER_CACHE.setdefault((username, kb), {})
-    norm_key = re.sub(r"\s+", " ", clean_input.strip().lower())
     is_tabular = is_tabular_analytics_question(clean_input, tabular_data)
-
-    if not is_tabular and not has_scope_overrides and norm_key in kb_cache:
-        hit = kb_cache[norm_key]
-        elapsed = round(time.time() - start_time, 2)
-        return {
-            **hit,
-            "cached": True,
-            "cache_key": norm_key,
-            "execution_time_seconds": elapsed,
-            "mentioned_sources": mentioned_sources,
-        }
 
     model_name = get_default_gemma4_model()
     if progress_cb:
@@ -592,23 +637,9 @@ def _run_chat_pipeline_core(username: str, req: ChatRequest, progress_cb=None) -
                 "referenced_images": [],
                 "intent": "tabular_analytics",
                 "detected_team": "",
-                "cached": False,
-                "cache_key": None,
                 "execution_time_seconds": elapsed,
                 "mentioned_sources": mentioned_sources,
             }
-
-    norm_standalone = re.sub(r"\s+", " ", standalone_q.strip().lower())
-    if not has_scope_overrides and norm_standalone in kb_cache:
-        hit = kb_cache[norm_standalone]
-        elapsed = round(time.time() - start_time, 2)
-        return {
-            **hit,
-            "cached": True,
-            "cache_key": norm_standalone,
-            "execution_time_seconds": elapsed,
-            "mentioned_sources": mentioned_sources,
-        }
 
     compiled_graph = build_bbps_multi_agent_graph(
         llm_factory=lambda temp: get_chat_model(model_name, temperature=temp),
@@ -681,24 +712,9 @@ def _run_chat_pipeline_core(username: str, req: ChatRequest, progress_cb=None) -
         "referenced_images": referenced_images,
         "intent": final_state.get("intent") or "compliance_qa",
         "detected_team": final_state.get("detected_team") or "",
-        "cached": False,
-        "cache_key": None,
         "execution_time_seconds": elapsed,
         "mentioned_sources": mentioned_sources,
     }
-
-    if not has_scope_overrides and payload["intent"] != "compare_circulars" and payload["answer"]:
-        kb_cache[norm_standalone] = {
-            "answer": payload["answer"],
-            "thought_trace": payload["thought_trace"],
-            "agent_trace": payload["agent_trace"],
-            "citations": payload["citations"],
-            "supersession_alerts": payload["supersession_alerts"],
-            "referenced_images": payload["referenced_images"],
-            "intent": payload["intent"],
-            "detected_team": payload["detected_team"],
-        }
-        payload["cache_key"] = norm_standalone
 
     append_kb_log(
         loaded["paths"]["kb_log"],

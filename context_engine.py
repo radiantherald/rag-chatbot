@@ -284,6 +284,7 @@ def _score_text_relevance(query: str, text: str) -> float:
         return 0.0
     q_tokens = [t for t in re.findall(r"[a-zA-Z0-9]{3,}", query.lower()) if t not in {
         "the", "and", "for", "with", "this", "that", "what", "which", "from", "are", "how",
+        "when", "where", "who", "why", "does", "under", "into", "about", "only", "have", "has",
         "circular", "circulars", "bbps", "rule", "rules", "compare", "between",
     }]
     if not q_tokens:
@@ -366,7 +367,9 @@ def plan_context_selection(
         strategy = "manifest_scored_context"
 
         # Optional LLM Manifest Router augmentation for synonym/semantic queries in large libraries
-        if manifest_router_fn is not None and len(available) > 3:
+        # Skip the extra LLM round-trip when lexical scoring already found a strong, decisive match.
+        top_content_score = scored[0][0] if scored else 0.0
+        if manifest_router_fn is not None and len(available) > 3 and top_content_score < 4.5:
             try:
                 manifest_xml = build_circular_manifest(doc_store, registry)
                 routed_sources = manifest_router_fn(query, manifest_xml, available) or []

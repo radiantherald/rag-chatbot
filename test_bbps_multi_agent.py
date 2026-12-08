@@ -713,6 +713,16 @@ def test_per_kb_recent_chats_persistence_and_endpoints(tmp_path):
         assert len(r_a.json()["chats"]) == 1
         assert r_a.json()["chats"][0]["message_count"] == 4
 
+        # Search by word inside assistant reply ("crore")
+        r_search = client.get("/api/libraries/kb_alpha/chats?q=crore", headers=headers)
+        assert r_search.status_code == 200
+        assert len(r_search.json()["chats"]) == 1
+        assert "crore" in r_search.json()["chats"][0]["match_snippet"].lower()
+
+        r_miss = client.get("/api/libraries/kb_alpha/chats?q=nonexistentword", headers=headers)
+        assert r_miss.status_code == 200
+        assert r_miss.json()["chats"] == []
+
         r_b = client.get("/api/libraries/kb_beta/chats", headers=headers)
         assert r_b.status_code == 200
         assert r_b.json()["chats"] == []
@@ -729,6 +739,75 @@ def test_per_kb_recent_chats_persistence_and_endpoints(tmp_path):
             if os.path.exists(p):
                 import shutil
                 shutil.rmtree(p, ignore_errors=True)
+
+
+def test_used_sources_trailer_filters_citations_and_document_detail_endpoint():
+    from fastapi.testclient import TestClient
+    import api_server
+    from context_engine import save_document_store
+    from circular_registry import save_circular_registry
+
+    docs = [
+        Document(
+            page_content="Circular NPCI/2025-26/BBPS/010 dated 10 May 2025\n# Settlement Rules\nSettlement runs T+1.",
+            metadata={"source": "settlement_010.pdf", "page": 0},
+        ),
+        Document(
+            page_content="Circular RBI/2025-26/141 dated 15 Sep 2025\n# Net Worth\nMinimum PA net worth is Rs 15 crore.",
+            metadata={"source": "pa_141.pdf", "page": 0},
+        ),
+    ]
+    reg = update_registry_from_raw_documents(docs)
+    doc_store = build_document_store_from_raw_docs(docs)
+
+    fake_llm = FakeListChatModel(
+        responses=[
+            'Minimum PA net worth is Rs 15 crore at application.\nUSED_SOURCES: ["pa_141.pdf"]'
+        ]
+    )
+    graph = build_bbps_multi_agent_graph(llm_factory=lambda t: fake_llm, document_store=doc_store)
+    out = graph.invoke({
+        "raw_query": "What is the minimum PA net worth?",
+        "standalone_query": "What is the minimum PA net worth?",
+        "circular_registry": reg,
+        "document_store": doc_store,
+        "available_sources": ["settlement_010.pdf", "pa_141.pdf"],
+    })
+    assert "USED_SOURCES" not in out["final_answer"]
+    assert [c["source"] for c in out["citations"]] == ["pa_141.pdf"]
+
+    # Also test document detail endpoint & empty message guard
+    client = TestClient(api_server.app)
+    token = api_server._create_token("doc_detail_user")
+    headers = {"Authorization": f"Bearer {token}"}
+    paths = api_server._user_paths("doc_detail_user", "test_kb")
+    try:
+        save_document_store(doc_store, paths["doc_store"])
+        save_circular_registry(reg, paths["registry"])
+
+        r_lib = client.get("/api/libraries/test_kb", headers=headers)
+        assert r_lib.status_code == 200
+        srcs = r_lib.json()["sources"]
+        assert len(srcs) == 2
+        assert "headings_preview" in srcs[0]
+        assert "applicable_internal_teams" in srcs[0]
+
+        r_doc = client.get("/api/libraries/test_kb/documents/pa_141.pdf", headers=headers)
+        assert r_doc.status_code == 200
+        assert r_doc.json()["total_pages"] == 1
+        assert "Rs 15 crore" in r_doc.json()["pages"][0]["content"]
+
+        r_empty = client.post(
+            "/api/chat",
+            headers=headers,
+            json={"kb_name": "test_kb", "message": "   "},
+        )
+        assert r_empty.status_code == 400
+    finally:
+        if os.path.exists(paths["user_dir"]):
+            import shutil
+            shutil.rmtree(paths["user_dir"], ignore_errors=True)
+
 
 
 

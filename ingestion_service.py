@@ -80,6 +80,9 @@ def resolve_available_model(available_models: List[str], match_terms: List[str],
 
 
 def get_default_gemma4_model() -> str:
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        return os.environ.get("OPENROUTER_MODEL", "google/gemma-3-27b-it").strip()
     models = get_ollama_models()
     return resolve_available_model(models, ["gemma4"], FIXED_GEMMA4_MODEL)
 
@@ -110,11 +113,12 @@ def get_chat_model(model_name: str = FIXED_GEMMA4_MODEL, temperature: float = 0.
         )
     clean_model = model_name.replace("[OpenAI] ", "").replace("[Ollama] ", "")
     enable_thinking = os.environ.get("BBPS_ENABLE_THINKING", "0").strip().lower() in {"1", "true", "yes"}
+    num_ctx = int(os.environ.get("OLLAMA_NUM_CTX", "32768"))
     return FastChatOllama(
         model=clean_model,
         base_url=OLLAMA_HOST,
         temperature=temperature,
-        num_ctx=16384,
+        num_ctx=num_ctx,
         think=True if enable_thinking else False,
     )
 
@@ -186,8 +190,35 @@ def run_vision_prompt(
     prompt: str,
     timeout: Tuple[int, int] = (10, 1800),
 ) -> str:
-    clean_model = model_name.replace("[OpenAI] ", "").replace("[Ollama] ", "")
     b64_image = base64.b64encode(image_bytes).decode("ascii")
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        or_model = os.environ.get("OPENROUTER_VISION_MODEL") or os.environ.get("OPENROUTER_MODEL", "google/gemini-3.8-flash")
+        or_payload = {
+            "model": or_model.strip(),
+            "temperature": 0.0,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_image}"}},
+                    ],
+                }
+            ],
+        }
+        resp = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={"Authorization": f"Bearer {openrouter_key}", "Content-Type": "application/json"},
+            json=or_payload,
+            timeout=120,
+        )
+        resp.raise_for_status()
+        choices = resp.json().get("choices") or []
+        raw_or = (choices[0].get("message", {}).get("content", "") if choices else "") or ""
+        return clean_thinking_tags(raw_or) or raw_or.strip()
+
+    clean_model = model_name.replace("[OpenAI] ", "").replace("[Ollama] ", "")
     payload: Dict[str, Any] = {
         "model": clean_model,
         "stream": False,
@@ -398,8 +429,8 @@ def parse_uploaded_files(
                             ))
                     elif run_vlm:
                         vlm_prompt = (
-                            "Describe this extracted image from a PDF page. Focus on diagrams, charts, "
-                            "flowcharts, tables, labels, and any visible text. Do not hallucinate."
+                            "Describe this extracted diagram, table, or chart from a PDF page. "
+                            "Include visible text and structure concisely. Do not hallucinate."
                         )
                         for img_index, img in enumerate(image_list):
                             try:
@@ -408,13 +439,22 @@ def parse_uploaded_files(
                                 continue
                             image_bytes = base_image.get("image")
                             image_ext = base_image.get("ext", "png")
-                            if not image_bytes:
+                            img_w = int(base_image.get("width") or 0)
+                            img_h = int(base_image.get("height") or 0)
+                            # Skip small decorative logos/emblems/signatures on pages that already have native text
+                            if not image_bytes or len(image_bytes) < 6144 or (img_w and img_h and (img_w < 180 or img_h < 140)):
                                 continue
                             image_filename = f"{os.path.splitext(safe_name)[0]}_p{page_num + 1}_i{img_index + 1}.{image_ext}"
                             image_save_path = os.path.join("static/images", image_filename)
                             with open(image_save_path, "wb") as img_file:
                                 img_file.write(image_bytes)
-                            image_vlm_text = run_vision_prompt(image_bytes, vlm_model, vlm_prompt)
+                            try:
+                                image_vlm_text = run_vision_prompt(image_bytes, vlm_model, vlm_prompt)
+                            except Exception as vlm_err:
+                                print(f"Skipping embedded image VLM on {safe_name} p{page_num + 1}: {vlm_err}")
+                                continue
+                            if not image_vlm_text:
+                                continue
                             processed_images.append({
                                 "source": safe_name,
                                 "page": page_num + 1,
@@ -469,7 +509,7 @@ def parse_uploaded_files(
                                         metadata={
                                             "source": safe_name,
                                             "page": "N/A",
-                                            "type": "image",
+                                            "type": "docx_image",
                                             "image_path": image_save_path,
                                         },
                                     ))
@@ -494,38 +534,45 @@ def parse_uploaded_files(
                 documents.extend(docs)
 
             elif file_ext in {".xlsx", ".xls"}:
-                df = pd.read_excel(tmp_file_path)
-                tabular_data[safe_name] = df
-                group_size = 10
-                current_group: List[str] = []
-                start_row_idx = 1
-                for index, row in df.iterrows():
-                    row_text = [f"{col}: {row[col]}" for col in df.columns if pd.notna(row[col])]
-                    row_content = ", ".join(row_text)
-                    if row_content.strip():
-                        current_group.append(f"[Row {index + 1}] {row_content}")
-                    if len(current_group) >= group_size:
+                sheets_dict = pd.read_excel(tmp_file_path, sheet_name=None)
+                non_empty_sheets = {k: v for k, v in (sheets_dict or {}).items() if v is not None and not v.empty}
+                if len(non_empty_sheets) == 1:
+                    tabular_data[safe_name] = next(iter(non_empty_sheets.values()))
+                else:
+                    for s_name, s_df in non_empty_sheets.items():
+                        tabular_data[f"{safe_name} [{s_name}]"] = s_df
+                for s_name, df in non_empty_sheets.items():
+                    sheet_prefix = f"[Sheet: {s_name}] " if len(non_empty_sheets) > 1 else ""
+                    group_size = 10
+                    current_group: List[str] = []
+                    start_row_idx = 1
+                    for index, row in df.iterrows():
+                        row_text = [f"{col}: {row[col]}" for col in df.columns if pd.notna(row[col])]
+                        row_content = ", ".join(row_text)
+                        if row_content.strip():
+                            current_group.append(f"{sheet_prefix}[Row {index + 1}] {row_content}")
+                        if len(current_group) >= group_size:
+                            documents.append(Document(
+                                page_content="\n".join(current_group),
+                                metadata={
+                                    "source": safe_name,
+                                    "row_start": start_row_idx,
+                                    "row_end": index + 1,
+                                    "type": "excel_row_group",
+                                },
+                            ))
+                            current_group = []
+                            start_row_idx = index + 2
+                    if current_group:
                         documents.append(Document(
                             page_content="\n".join(current_group),
                             metadata={
                                 "source": safe_name,
                                 "row_start": start_row_idx,
-                                "row_end": index + 1,
+                                "row_end": len(df),
                                 "type": "excel_row_group",
                             },
                         ))
-                        current_group = []
-                        start_row_idx = index + 2
-                if current_group:
-                    documents.append(Document(
-                        page_content="\n".join(current_group),
-                        metadata={
-                            "source": safe_name,
-                            "row_start": start_row_idx,
-                            "row_end": len(df),
-                            "type": "excel_row_group",
-                        },
-                    ))
 
             elif file_ext == ".txt":
                 with open(tmp_file_path, "r", encoding="utf-8", errors="ignore") as txt_f:
@@ -537,7 +584,9 @@ def parse_uploaded_files(
                     ))
 
             elif file_ext in {".png", ".jpg", ".jpeg"}:
-                image_save_path = os.path.join("static/images", safe_name)
+                short_hash = hashlib.sha256(raw_bytes).hexdigest()[:8]
+                stem, ext_part = os.path.splitext(safe_name)
+                image_save_path = os.path.join("static/images", f"{stem}_{short_hash}{ext_part}")
                 with open(image_save_path, "wb") as img_file:
                     img_file.write(raw_bytes)
                 deferred_image_tasks.append({
@@ -587,7 +636,7 @@ def parse_uploaded_files(
                     metadata={
                         "source": task["name"],
                         "page": 1,
-                        "type": "ocr_page",
+                        "type": "image",
                         "image_path": task["save_path"],
                     },
                 ))
@@ -690,6 +739,7 @@ def answer_tabular_analytics(question: str, tabular_data: Dict[str, pd.DataFrame
 def get_standalone_question(user_input: str, chat_history: List[Any], llm_model_name: str = FIXED_GEMMA4_MODEL) -> str:
     if not chat_history:
         return user_input
+    recent_history = list(chat_history)[-6:]
     llm = get_chat_model(llm_model_name, temperature=0)
     prompt = ChatPromptTemplate.from_messages([
         ("system", """You are a strict query reformulator.
@@ -702,7 +752,7 @@ STRICT RULES:
         ("human", "{input}"),
     ])
     try:
-        out = (prompt | llm | StrOutputParser()).invoke({"chat_history": chat_history, "input": user_input})
+        out = (prompt | llm | StrOutputParser()).invoke({"chat_history": recent_history, "input": user_input})
         out = clean_thinking_tags(out)
         if not out or len(out) > 300 or out.lower().startswith("thinking..."):
             return user_input
