@@ -729,7 +729,7 @@ export default function App() {
     }
   };
 
-  // Load selected library details and recent chats
+  // Load selected library details and recent chats (only after libraries list resolves)
   useEffect(() => {
     if (!username || creatingNewLib || !selectedLib) {
       if (creatingNewLib) {
@@ -738,6 +738,10 @@ export default function App() {
       }
       return;
     }
+    if (libraries.length > 0 && !libraries.includes(selectedLib)) {
+      return;
+    }
+    let cancelled = false;
     setMessages([]);
     setActiveChatId(null);
     setChatSearch('');
@@ -746,19 +750,45 @@ export default function App() {
     api
       .getLibrary(selectedLib)
       .then((res) => {
-        setSources(res.sources || []);
+        if (!cancelled) setSources(res.sources || []);
       })
-      .catch(() => setSources([]))
-      .finally(() => setLoadingLib(false));
-    refreshChats(selectedLib, '');
-  }, [username, selectedLib, creatingNewLib]);
+      .catch(() => {
+        if (!cancelled) setSources([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingLib(false);
+      });
+    api
+      .listChats(selectedLib, '')
+      .then((res) => {
+        if (!cancelled) setRecentChats(res.chats || []);
+      })
+      .catch(() => {
+        if (!cancelled) setRecentChats([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [username, selectedLib, creatingNewLib, libraries]);
 
   useEffect(() => {
     if (!username || creatingNewLib || !selectedLib) return;
+    if (libraries.length > 0 && !libraries.includes(selectedLib)) return;
+    let cancelled = false;
     const t = setTimeout(() => {
-      refreshChats(selectedLib, chatSearch);
+      api
+        .listChats(selectedLib, chatSearch)
+        .then((res) => {
+          if (!cancelled) setRecentChats(res.chats || []);
+        })
+        .catch(() => {
+          if (!cancelled) setRecentChats([]);
+        });
     }, 180);
-    return () => clearTimeout(t);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
   }, [chatSearch]);
 
   useEffect(() => {
@@ -1154,7 +1184,7 @@ export default function App() {
 
         {uploadNotice && <div className="alert alert-success" style={{ fontSize: '0.78rem' }}>{uploadNotice}</div>}
 
-        {(recentChats.length > 0 || chatSearch.trim().length > 0) && (
+        {!creatingNewLib && libraries.includes(activeKbName) && (
           <>
             <div className="divider" />
             <div className="section-title" style={{ marginBottom: '0.45rem' }}>
@@ -1176,7 +1206,9 @@ export default function App() {
             </div>
             {recentChats.length === 0 ? (
               <div style={{ fontSize: '0.76rem', color: '#9ca3af', padding: '0.25rem 0.2rem' }}>
-                No chats matching "{chatSearch.trim()}"
+                {chatSearch.trim()
+                  ? `No chats matching "${chatSearch.trim()}"`
+                  : 'No recent chats yet.'}
               </div>
             ) : (
               <div className="recent-chats-list">
