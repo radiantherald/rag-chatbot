@@ -467,24 +467,42 @@ def api_list_chats(kb_name: str, q: str = "", username: str = Depends(get_curren
     paths = _user_paths(username, kb_name)
     with _CHATS_LOCK:
         chats = _load_chats(paths["chats"])
-    q_clean = (q or "").strip().lower()
+    q_clean = re.sub(r"\s+", " ", (q or "").strip().lower())
+    terms = q_clean.split() if q_clean else []
     summaries = []
     for c in chats:
         title = c.get("title") or "Untitled Chat"
         msgs = c.get("messages") or []
         match_snippet = ""
-        if q_clean:
-            title_hit = q_clean in title.lower()
+        if terms:
+            full_chat_text = "\n".join(
+                [title] + [m.get("content") or "" for m in msgs]
+            ).lower()
+            if not all(term in full_chat_text for term in terms):
+                continue
             matched_msg = next(
                 (m.get("content", "") for m in msgs if q_clean in (m.get("content") or "").lower()),
                 None,
             )
-            if not title_hit and matched_msg is None:
-                continue
+            anchor = q_clean
+            if matched_msg is None:
+                matched_msg = next(
+                    (
+                        m.get("content", "")
+                        for m in msgs
+                        if any(term in (m.get("content") or "").lower() for term in terms)
+                    ),
+                    None,
+                )
+                if matched_msg:
+                    anchor = next(
+                        (t for t in terms if t in matched_msg.lower()),
+                        terms[0],
+                    )
             if matched_msg:
-                idx = matched_msg.lower().find(q_clean)
+                idx = matched_msg.lower().find(anchor)
                 start = max(0, idx - 24)
-                end = min(len(matched_msg), idx + len(q_clean) + 46)
+                end = min(len(matched_msg), idx + len(anchor) + 46)
                 prefix = "..." if start > 0 else ""
                 suffix = "..." if end < len(matched_msg) else ""
                 match_snippet = prefix + re.sub(r"\s+", " ", matched_msg[start:end]).strip() + suffix

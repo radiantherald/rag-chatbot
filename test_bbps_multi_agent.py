@@ -713,11 +713,15 @@ def test_per_kb_recent_chats_persistence_and_endpoints(tmp_path):
         assert len(r_a.json()["chats"]) == 1
         assert r_a.json()["chats"][0]["message_count"] == 4
 
-        # Search by word inside assistant reply ("crore")
+        # Search by word inside assistant reply ("crore") and out-of-order multi-word ("crore minimum")
         r_search = client.get("/api/libraries/kb_alpha/chats?q=crore", headers=headers)
         assert r_search.status_code == 200
         assert len(r_search.json()["chats"]) == 1
         assert "crore" in r_search.json()["chats"][0]["match_snippet"].lower()
+
+        r_multi = client.get("/api/libraries/kb_alpha/chats?q=crore+minimum", headers=headers)
+        assert r_multi.status_code == 200
+        assert len(r_multi.json()["chats"]) == 1
 
         r_miss = client.get("/api/libraries/kb_alpha/chats?q=nonexistentword", headers=headers)
         assert r_miss.status_code == 200
