@@ -1,4 +1,4 @@
-# BBPS Circular Compliance Chatbot (Context Engineering)
+# Circular Compliance Chatbot (Context Engineering)
 
 A multi-agent circular compliance chatbot built with **FastAPI**, **LangGraph**, **Context Engineering** (structured circular registry + full-context/budgeted document store instead of vector-only chunking), and a **React + Vite** frontend.
 
