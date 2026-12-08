@@ -621,7 +621,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const [libraries, setLibraries] = useState([]);
-  const [selectedLib, setSelectedLib] = useState('vision_kb');
+  const [selectedLib, setSelectedLib] = useState('');
   const [creatingNewLib, setCreatingNewLib] = useState(false);
   const [newLibName, setNewLibName] = useState('new_library');
   const [libMenuOpen, setLibMenuOpen] = useState(false);
@@ -772,8 +772,7 @@ export default function App() {
   }, [username, selectedLib, creatingNewLib, libraries]);
 
   useEffect(() => {
-    if (!username || creatingNewLib || !selectedLib) return;
-    if (libraries.length > 0 && !libraries.includes(selectedLib)) return;
+    if (!username || creatingNewLib || !selectedLib || !libraries.includes(selectedLib)) return;
     let cancelled = false;
     const t = setTimeout(() => {
       api
@@ -789,7 +788,7 @@ export default function App() {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [chatSearch]);
+  }, [username, selectedLib, creatingNewLib, chatSearch, libraries]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
