@@ -1,5 +1,14 @@
 # Github's default gitignore for Python
 
+# Local runtime & packaging artifacts
+.env
+user_data/
+ocr_cache/
+wheels/
+static/images/
+frontend/node_modules/
+frontend/dist/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
